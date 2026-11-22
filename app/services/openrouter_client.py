@@ -335,6 +335,37 @@ class OpenRouterClient:
                 "usage": usage,
             }
 
+    async def web_search_lookup(self, query: str, model: Optional[str] = None) -> str:
+        """On-demand web search, invoked as a tool by a character.
+
+        The global web plugin is OFF by default (cost control); this runs a
+        single web-grounded completion (web plugin forced ON) on a CHEAP model
+        and returns the findings. A character only pays for web search on the
+        turns it actually decides to search.
+        """
+        q = (query or "").strip()
+        if not q:
+            return "No search query was provided."
+        try:
+            resp = await self.chat_completion(
+                messages=[
+                    {"role": "system", "content": (
+                        "You are a web research assistant. Search the web for the "
+                        "user's query and reply with the key, up-to-date facts. "
+                        "Be concise. Include the source URLs you used."
+                    )},
+                    {"role": "user", "content": q},
+                ],
+                model=settings.character_state_model,  # cheap model (haiku)
+                temperature=0.3,
+                max_tokens=700,
+                web_search=True,  # force the web plugin ON for this call only
+            )
+            return (resp.choices[0].message.content or "No results found.").strip()
+        except Exception as e:
+            logger.warning(f"web_search_lookup failed: {e}")
+            return f"Web search failed: {e}"
+
     def _final_response(self, model, content: str, usage: dict) -> ChatCompletionResponse:
         return ChatCompletionResponse(
             id=f"chatcmpl-{uuid.uuid4().hex[:8]}",

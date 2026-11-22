@@ -21,13 +21,61 @@ class RAGEngine:
         self.embedding_dim = settings.embedding_dimensions
         logger.info(f"OpenAI embedding model ready (dimension: {self.embedding_dim})")
 
+    # OpenAI embeddings API caps a single request at 300k tokens and 2048 inputs.
+    _MAX_TOKENS_PER_REQUEST = 250_000
+    _MAX_INPUTS_PER_REQUEST = 2048
+    _MAX_TOKENS_PER_INPUT = 8191  # per-input cap for text-embedding-3-* models
+
+    def _get_token_encoder(self):
+        enc = getattr(self, '_token_encoder', None)
+        if enc is None:
+            import tiktoken
+            try:
+                enc = tiktoken.encoding_for_model(self._model)
+            except Exception:
+                enc = tiktoken.get_encoding('cl100k_base')
+            self._token_encoder = enc
+        return enc
+
     def _get_embeddings(self, texts: List[str]) -> List[List[float]]:
-        resp = self._client.embeddings.create(
-            input=texts,
-            model=self._model,
-            dimensions=self.embedding_dim,
-        )
-        return [d.embedding for d in resp.data]
+        if not texts:
+            return []
+        enc = self._get_token_encoder()
+
+        # Truncate any single input over the per-input cap, and record token counts.
+        prepared: List[str] = []
+        token_counts: List[int] = []
+        for t in texts:
+            t = t if t else ' '
+            tokens = enc.encode(t)
+            if len(tokens) > self._MAX_TOKENS_PER_INPUT:
+                tokens = tokens[: self._MAX_TOKENS_PER_INPUT]
+                t = enc.decode(tokens) or ' '
+            prepared.append(t)
+            token_counts.append(len(tokens))
+
+        # Split into sub-batches under the per-request token and input limits,
+        # so large files no longer 400 with max_tokens_per_request.
+        embeddings: List[List[float]] = []
+        i = 0
+        n = len(prepared)
+        while i < n:
+            batch: List[str] = []
+            batch_tokens = 0
+            while i < n and len(batch) < self._MAX_INPUTS_PER_REQUEST:
+                nxt = token_counts[i]
+                if batch and batch_tokens + nxt > self._MAX_TOKENS_PER_REQUEST:
+                    break
+                batch.append(prepared[i])
+                batch_tokens += nxt
+                i += 1
+            resp = self._client.embeddings.create(
+                input=batch,
+                model=self._model,
+                dimensions=self.embedding_dim,
+            )
+            embeddings.extend(d.embedding for d in resp.data)
+        return embeddings
 
     def encode(self, text: str) -> np.ndarray:
         vecs = self._get_embeddings([text])

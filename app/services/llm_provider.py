@@ -184,6 +184,15 @@ class UnifiedLLMClient:
             temperature=temperature, max_tokens=max_tokens, top_p=top_p,
         )
 
+    async def web_search_lookup(self, query: str, model: Optional[str] = None) -> str:
+        """Delegate the on-demand `web_search` tool to the provider (OpenRouter).
+
+        The global web plugin is OFF by default; this runs a single web-grounded
+        lookup only when a character actively calls the web_search tool."""
+        if hasattr(self.provider, "web_search_lookup"):
+            return await self.provider.web_search_lookup(query, model=model)
+        return "Web search is not available for this provider."
+
     async def chat_completion_stream(
         self,
         messages: List[Dict],

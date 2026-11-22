@@ -71,9 +71,10 @@ Thumbs.db
 htmlcov/
 .tox/
 
-# Model cache
+# Model cache (downloaded ML weights at the repo root — NOT app/models/,
+# which is the Pydantic schema package and must be committed).
 .cache/
-models/
+/models/
 
 # Temporary files
 *.tmp

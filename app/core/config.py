@@ -29,7 +29,12 @@ class Settings(BaseSettings):
     # Enable OpenRouter's built-in web search plugin so characters can research
     # live info. Runs a web search on relevant queries (adds cost/latency per
     # message). Set OPENROUTER_WEB_SEARCH=false in .env to disable.
-    openrouter_web_search: bool = True
+    # Default OFF for cost control: live web search is no longer attached to
+    # every reply. Characters invoke it ON DEMAND via the `web_search` tool.
+    openrouter_web_search: bool = False
+    # Offer the on-demand web_search tool so characters can research live
+    # info only when they choose to (replaces the always-on web plugin).
+    enable_web_search_tool: bool = True
 
     # OpenAI API Configuration (used for embeddings)
     openai_api_key: Optional[str] = None
@@ -61,7 +66,7 @@ class Settings(BaseSettings):
     enable_postgresql: bool = False
     enable_metrics: bool = False
     enable_notion_tools: bool = False  # Let characters call Notion MCP tools (search/read/create)
-    notion_tool_max_iters: int = 6     # Max tool-call rounds/response (round 1 is spent on the lazy 'open_notion' gateway, leaving ~5 for real tools)
+    notion_tool_max_iters: int = 3     # Max tool-call rounds/response (capped for cost control; round 1 often spent on the lazy 'open_notion' gateway)
     notion_default_parent_id: str = ""  # Notion data_source/database id new pages are created under
 
     # --- Character relational-state memory (backend-driven, cost-neutral) ---

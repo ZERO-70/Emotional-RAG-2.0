@@ -413,7 +413,9 @@ class MemoryManager:
         query: str,
         query_emotion: Optional[str] = None,
         top_k: int = 3,
-        max_tokens: int = 1000
+        max_tokens: int = 1000,
+        query_embedding=None,
+        use_reranker: bool = True
     ) -> str:
         """
         Retrieve semantically relevant context using RAG.
@@ -424,12 +426,18 @@ class MemoryManager:
             query_emotion: Detected emotion for boosting
             top_k: Number of results to retrieve
             max_tokens: Maximum tokens in returned context
+            query_embedding: Precomputed vector for `query`. Embedding is a
+                blocking network call, and the caller needs the same vector for
+                the knowledge base, so it is computed once and passed in.
+            use_reranker: False fetches fewer candidates and keeps the vector
+                order instead of running the cross-encoder. It costs about a
+                second, which a live call cannot spare.
             
         Returns:
             Formatted context string
         """
-        # Generate query embedding
-        query_embedding = self.rag_engine.encode(query)
+        if query_embedding is None:
+            query_embedding = self.rag_engine.encode(query)
         
         if self.chromadb_store:
             # Use ChromaDB for semantic search
@@ -438,7 +446,7 @@ class MemoryManager:
                 fetch_k = top_k * 2
                 try:
                     import app.main as _main_module
-                    if _main_module.reranker is not None:
+                    if _main_module.reranker is not None and use_reranker:
                         fetch_k = max(20, top_k * 6)  # Wider net for cross-encoder to pick from
                 except Exception:
                     pass
@@ -468,7 +476,7 @@ class MemoryManager:
                 # Apply emotional boosting (only when NOT using reranker — reranker overrides scores)
                 try:
                     import app.main as _main_module
-                    _has_reranker = _main_module.reranker is not None
+                    _has_reranker = _main_module.reranker is not None and use_reranker
                 except Exception:
                     _has_reranker = False
 

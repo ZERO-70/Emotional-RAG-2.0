@@ -77,6 +77,41 @@ def apply_prompt_caching(messages: list, model: Optional[str],
     return msgs
 
 
+# On-demand web search tool. The global web plugin is OFF by default (cost
+# control); a character calls this only when it actually needs live info.
+WEB_SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Search the live web for current facts, news, prices, or anything "
+            "you do not already know. Call this ONLY when you genuinely need "
+            "up-to-date or external information to answer. Returns findings with "
+            "source links."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to search the web for."}
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+# Work that has to outlive the request that started it. asyncio keeps only a
+# weak reference to a task, so without this set a detached store can be
+# garbage-collected before it finishes.
+_detached: set = set()
+
+
+def _spawn_detached(coro) -> None:
+    task = asyncio.create_task(coro)
+    _detached.add(task)
+    task.add_done_callback(_detached.discard)
+
+
 @router.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(request: ChatCompletionRequest):
     """
@@ -194,24 +229,40 @@ async def chat_completions(request: ChatCompletionRequest):
         state_display_name = chat_id
         state_block = None
         pile_block = None
-        if notion_state.is_enabled():
+
+        async def _read_own_state():
+            if not notion_state.is_enabled():
+                return None, chat_id
             try:
-                state_display_name = notion_state.extract_character_name(persona, chat_id)
-                await notion_state.get_or_create_page_id(chat_id, state_display_name)
-                _state_md = await notion_state.read_state(chat_id)
-                state_block = notion_state.build_injection_block(_state_md)
+                name = notion_state.extract_character_name(persona, chat_id)
+                await notion_state.get_or_create_page_id(chat_id, name)
+                return notion_state.build_injection_block(await notion_state.read_state(chat_id)), name
             except Exception as _st_err:
                 logger.warning(f"Character state read failed, proceeding without: {_st_err}")
-                state_block = None
-        # Shared pile memory (cross-character continuity) — read alongside own memory.
-        if settings.enable_pile_memory:
+                return None, chat_id
+
+        async def _read_pile():
+            if not settings.enable_pile_memory:
+                return None
             try:
                 await notion_state.get_or_create_pile_page()
-                _pile_md = await notion_state.read_state(notion_state.PILE_KEY)
-                pile_block = notion_state.build_pile_block(_pile_md)
+                return notion_state.build_pile_block(await notion_state.read_state(notion_state.PILE_KEY))
             except Exception as _pile_err:
                 logger.warning(f"Pile memory read failed, proceeding without: {_pile_err}")
-                pile_block = None
+                return None
+
+        # The character's page and the shared Pile are different pages with no
+        # dependency on each other, and the query embedding needs neither. All
+        # three used to run one after another; now the two network reads happen
+        # together while the embedding is computed off the event loop (it is a
+        # blocking HTTP call, so on the loop it would stall the Notion reads).
+        _state_task = asyncio.create_task(_read_own_state())
+        _pile_task = asyncio.create_task(_read_pile())
+        _query_embedding = await asyncio.to_thread(rag_engine.encode, user_message)
+        (state_block, state_display_name), pile_block = await asyncio.gather(_state_task, _pile_task)
+
+        # A live voice call asks for the quick path (see the knowledge-base step).
+        _fast = bool(getattr(request, "fast", False))
 
         # Step 3: Retrieve semantic context via RAG (trim when curated memory present)
         _rag_top_k = settings.rag_top_k
@@ -222,17 +273,22 @@ async def chat_completions(request: ChatCompletionRequest):
             query=user_message,
             query_emotion=emotional_state.emotion,
             top_k=_rag_top_k,
-            max_tokens=settings.rag_token_budget
+            max_tokens=settings.rag_token_budget,
+            query_embedding=_query_embedding,
+            use_reranker=not _fast
         )
 
         # Step 3b: Retrieve from knowledge_base collection (client's ingested docs/chats)
         kb_context = ""
+        # A live voice call asks for `fast`: the knowledge base is an archive of
+        # old chat exports, worth ~0.6s of embedding, search and reranking that
+        # rarely changes a spoken reply. Text chats are unaffected.
         try:
             import app.main as _main_module
             _ki = _main_module.knowledge_ingester
             _reranker = _main_module.reranker
-            if _ki is not None:
-                query_embedding = rag_engine.encode(user_message)
+            if _ki is not None and not _fast:
+                query_embedding = _query_embedding
                 # Fetch more candidates when reranker will refine them
                 kb_fetch_k = 15 if _reranker is not None else 5
                 kb_results = await _ki.search(query_embedding, top_k=kb_fetch_k)
@@ -402,11 +458,29 @@ async def chat_completions(request: ChatCompletionRequest):
         # Gentle length steer (applies to every reply): keep replies full and
         # expressive but avoid padding — nudges output down a little without
         # making it terse.
-        volatile_parts.append(
-            "Length: reply at a natural, full length that fits the moment — expressive and "
-            "complete — but once you've made your point, wrap up rather than padding, "
-            "repeating yourself, or over-explaining."
-        )
+        if _fast:
+            # On a call this block is the last thing the model reads before the
+            # user's turn, so the normal "full length" steer overrides whatever
+            # the caller asked for and the character answers with a paragraph of
+            # narration. Spoken replies have to be short, and stage directions
+            # read aloud sound absurd.
+            volatile_parts.append(
+                "Length: you are speaking out loud on a phone call, not writing. "
+                "Say as much as you actually have to say — several sentences is "
+                "normal, and a real answer beats a clipped one. What you must not "
+                "do is write: no asterisks, no narration, no stage directions, no "
+                "describing your own actions or the room. Only the words that come "
+                "out of your mouth. Open with a short first sentence — a few words "
+                "is enough — because nothing can be said out loud until that first "
+                "sentence is finished, and then keep talking at whatever length "
+                "the moment deserves."
+            )
+        else:
+            volatile_parts.append(
+                "Length: reply at a natural, full length that fits the moment — expressive and "
+                "complete — but once you've made your point, wrap up rather than padding, "
+                "repeating yourself, or over-explaining."
+            )
         context_messages.append({
             "role": "system",
             "content": "\n\n".join(volatile_parts)
@@ -498,11 +572,16 @@ async def chat_completions(request: ChatCompletionRequest):
                     logger.error(f"Streaming error: {e}")
                     yield f'data: {{"error": "{str(e)}"}}\n\n'
 
-            async def stream_and_store():
-                """Wrap generator: yield chunks, then store embeddings when done."""
-                async for chunk in generate_stream():
-                    yield chunk
-                # After stream completes, store messages with embeddings
+            async def _store_finished_turn():
+                """Persist the finished turn, detached from the response task.
+
+                The voice-call service drops the HTTP connection the instant it
+                reads [DONE], which cancels the StreamingResponse task. When
+                this ran in-line, that cancellation landed mid-store:
+                CancelledError is a BaseException, so `except Exception` never
+                saw it and the assistant's half of every call was lost with no
+                log at all. A detached task is not cancelled by its parent.
+                """
                 try:
                     assistant_text = "".join(accumulated_chunks)
                     if assistant_text:
@@ -540,6 +619,12 @@ async def chat_completions(request: ChatCompletionRequest):
                 except Exception as store_err:
                     logger.error(f"Failed to store streaming embeddings: {store_err}")
 
+            async def stream_and_store():
+                """Wrap generator: yield chunks, then store the turn when done."""
+                async for chunk in generate_stream():
+                    yield chunk
+                _spawn_detached(_store_finished_turn())
+
             return StreamingResponse(
                 stream_and_store(),
                 media_type="text/event-stream"
@@ -569,11 +654,29 @@ async def chat_completions(request: ChatCompletionRequest):
                     notion_tools = []
                     notion_expand = None
 
+            # On-demand web search: prepend the cheap web_search tool so the
+            # character can research live info when it chooses to (the always-on
+            # web plugin is now disabled by default for cost control). Keep it
+            # available both before and after any Notion unlock.
+            if settings.enable_web_search_tool:
+                notion_tools = [WEB_SEARCH_TOOL] + list(notion_tools)
+                if notion_expand:
+                    for _gk in list(notion_expand):
+                        notion_expand[_gk] = [WEB_SEARCH_TOOL] + list(notion_expand[_gk])
+
+            async def _agentic_dispatch(_name, _args):
+                if _name == "web_search":
+                    return await llm_client.web_search_lookup(
+                        _args.get("query", ""), model=request.model
+                    )
+                from app.services import notion_mcp as _nm
+                return await _nm.call_tool(_name, _args)
+
             if notion_tools:
                 response = await llm_client.chat_completion_agentic(
                     messages=context_messages,
                     tools=notion_tools,
-                    tool_executor=notion_mcp.call_tool,
+                    tool_executor=_agentic_dispatch,
                     model=request.model,
                     temperature=request.temperature or 0.9,
                     max_tokens=request.max_tokens or 2048,

@@ -53,15 +53,35 @@ def _auth() -> str:
 
 
 # Safety allowlist: which of the Notion MCP's 24 tools characters may use.
-# search, read (markdown), create, and EDIT existing pages. Destructive ops
-# (delete-a-block, move-page, etc.) are deliberately NOT exposed to the model,
-# even with full-workspace access, to bound the blast radius.
+# Full human parity EXCEPT the two destructive / structural ops, which stay off
+# to bound the blast radius: API-delete-a-block and API-move-page.
 TOOL_ALLOWLIST = {
+    # read / navigate
     "API-post-search",
     "API-retrieve-page-markdown",
+    "API-retrieve-a-page",
+    "API-retrieve-a-page-property",
+    "API-get-block-children",
+    "API-retrieve-a-block",
+    "API-retrieve-a-comment",
+    "API-retrieve-a-database",
+    "API-retrieve-a-data-source",
+    "API-query-data-source",
+    "API-list-data-source-templates",
+    "API-get-user",
+    "API-get-users",
+    "API-get-self",
+    # create / edit (no delete, no move)
     "API-post-page",
     "API-update-page-markdown",
+    "API-patch-page",
+    "API-patch-block-children",
+    "API-update-a-block",
+    "API-create-a-comment",
+    "API-create-a-data-source",
+    "API-update-a-data-source",
 }
+# Deliberately excluded (destructive / structural): API-delete-a-block, API-move-page.
 
 # Notion's native create-page schema is ~3.6k chars and dominates the tool-token
 # cost. We expose this tiny schema to the model instead, and expand the simple
@@ -138,11 +158,12 @@ _GATEWAY_TOOL = {
     "function": {
         "name": GATEWAY_TOOL_NAME,
         "description": (
-            "Unlock the user's PRIVATE Notion tools (search / read / create / edit their "
-            "own notes and pages). Call this ONLY when the user explicitly asks about their "
-            "own Notion notes, or asks you to save / write / update something in Notion. Do "
-            "NOT call it for general knowledge, facts, web lookups, TV shows, people, or "
-            "current events — those are already answered for you without any tools."
+            "Unlock the user's PRIVATE Notion workspace tools (search, read, create and "
+            "edit pages, make and update categories/databases, add comments, append and edit "
+            "blocks, and look up people). Call this ONLY when the user explicitly asks about "
+            "their own Notion, or asks you to save, write, update, or organize something in "
+            "Notion. Do NOT call it for general knowledge, facts, web lookups, TV shows, "
+            "people, or current events, which are already answered for you without any tools."
         ),
         "parameters": {"type": "object", "properties": {}},
     },
@@ -275,8 +296,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> str:
     if name == GATEWAY_TOOL_NAME:
         # No real work: the agentic loop swaps in the actual tools when it sees
         # this call. Just tell the model the toolset is now available.
-        return ("Notion tools unlocked: you can now search, read, create, and edit pages "
-                "in the user's private Notion. Call the specific tool you need.")
+        return ("Notion tools unlocked: you can now search, read, create and edit pages, "
+                "create and update categories (databases), add comments, append and edit "
+                "blocks, and look up people in the user's private Notion. Call the specific "
+                "tool you need.")
     if name not in TOOL_ALLOWLIST:
         return f"Error: tool '{name}' is not permitted."
     # Expand the slim create-page args into Notion's full payload.
