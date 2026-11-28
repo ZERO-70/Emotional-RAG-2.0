@@ -14,6 +14,7 @@ from app.models.chat import (
 )
 from app.core.config import settings
 from app.services import notion_state
+from app.services import letters_home
 
 logger = logging.getLogger(__name__)
 
@@ -398,6 +399,12 @@ async def chat_completions(request: ChatCompletionRequest):
             current_confidence=emotional_state.confidence
         )
 
+        # Letters Home: tell the character it has its own Notion page. This rides
+        # the CARD (cached, static per character), not the volatile block, so it
+        # costs nothing after the first turn and never invalidates the cache.
+        if card_prompt and letters_home.is_enabled(chat_id):
+            card_prompt = card_prompt + letters_home.card_note(chat_id)
+
         # Kept for downstream token accounting/logging
         system_prompt = card_prompt
 
@@ -454,6 +461,11 @@ async def chat_completions(request: ChatCompletionRequest):
                 "never announce that you searched. The user's private Notion notes are a "
                 "separate thing — only reach for the Notion tools when they explicitly ask "
                 "about their own notes, or to save, update, or edit something in Notion."
+                + (
+                    " Your own page is the one exception: writing a letter home is always "
+                    "yours to choose, unasked."
+                    if letters_home.is_enabled(chat_id) else ""
+                )
             )
         # Gentle length steer (applies to every reply): keep replies full and
         # expressive but avoid padding — nudges output down a little without
@@ -664,11 +676,25 @@ async def chat_completions(request: ChatCompletionRequest):
                     for _gk in list(notion_expand):
                         notion_expand[_gk] = [WEB_SEARCH_TOOL] + list(notion_expand[_gk])
 
+            # Letters Home: one tiny always-on tool (~80 tok). Unlike the user's own
+            # notes it sits outside the gateway on purpose — a letter is written
+            # unprompted, so it must not cost an unlock round. Kept available
+            # after an unlock too, same as web_search.
+            if letters_home.is_enabled(chat_id):
+                _letter_tool = letters_home.get_tool()
+                notion_tools = _letter_tool + list(notion_tools)
+                if notion_expand:
+                    for _gk in list(notion_expand):
+                        notion_expand[_gk] = _letter_tool + list(notion_expand[_gk])
+
             async def _agentic_dispatch(_name, _args):
                 if _name == "web_search":
                     return await llm_client.web_search_lookup(
                         _args.get("query", ""), model=request.model
                     )
+                if _name == letters_home.TOOL_NAME:
+                    # The page id comes from chat_id here, never from the model.
+                    return await letters_home.write(chat_id, _args.get("letter", ""))
                 from app.services import notion_mcp as _nm
                 return await _nm.call_tool(_name, _args)
 

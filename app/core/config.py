@@ -69,6 +69,12 @@ class Settings(BaseSettings):
     notion_tool_max_iters: int = 3     # Max tool-call rounds/response (capped for cost control; round 1 often spent on the lazy 'open_notion' gateway)
     notion_default_parent_id: str = ""  # Notion data_source/database id new pages are created under
 
+    # --- Letters Home (per-character append-only Notion page) ---
+    # Each character has its own page under The Sanctuary > Letters Home. The
+    # page id is resolved on the backend from data/letters_home_pages.json, so a
+    # character can only ever append to its own. Needs enable_notion_tools too.
+    enable_letters_home: bool = False  # master switch (enable via .env)
+
     # --- Character relational-state memory (backend-driven, cost-neutral) ---
     # Each character keeps ONE Notion page (a "relational memory") shared across
     # all of its chats (keyed by the session_id in request.user). The LLM never
