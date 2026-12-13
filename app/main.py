@@ -16,7 +16,7 @@ from app.services.mancer_client import MancerClient
 from app.services.llm_provider import UnifiedLLMClient
 from app.services.rag_engine import RAGEngine
 from app.services.emotion_tracker import EmotionTracker
-from app.routes import chat, health
+from app.routes import chat, health, computer
 from app.services.knowledge_ingester import KnowledgeIngester
 
 # Phase 2 imports (conditional)
@@ -271,6 +271,7 @@ app.add_middleware(
 # Register routes
 app.include_router(chat.router, tags=["chat"])
 app.include_router(health.router, tags=["health"])
+app.include_router(computer.router, tags=["computer"])
 
 
 @app.get("/")

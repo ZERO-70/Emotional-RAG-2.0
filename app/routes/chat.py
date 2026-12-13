@@ -15,6 +15,7 @@ from app.models.chat import (
 from app.core.config import settings
 from app.services import notion_state
 from app.services import letters_home
+from app.services import computer_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -405,6 +406,12 @@ async def chat_completions(request: ChatCompletionRequest):
         if card_prompt and letters_home.is_enabled(chat_id):
             card_prompt = card_prompt + letters_home.card_note(chat_id)
 
+        # Computer use: Telegram turns only. Calls send fast=true (jamie-call) and
+        # never get the tool, so a task can't be started mid-call.
+        _computer = computer_tasks.is_enabled() and not _fast
+        if card_prompt and _computer:
+            card_prompt = card_prompt + computer_tasks.card_note()
+
         # Kept for downstream token accounting/logging
         system_prompt = card_prompt
 
@@ -687,6 +694,15 @@ async def chat_completions(request: ChatCompletionRequest):
                     for _gk in list(notion_expand):
                         notion_expand[_gk] = _letter_tool + list(notion_expand[_gk])
 
+            # Computer use: same always-on pattern as Letters Home, outside the
+            # Notion gateway, and kept after an unlock too.
+            if _computer:
+                _computer_tool = computer_tasks.get_tool()
+                notion_tools = _computer_tool + list(notion_tools)
+                if notion_expand:
+                    for _gk in list(notion_expand):
+                        notion_expand[_gk] = _computer_tool + list(notion_expand[_gk])
+
             async def _agentic_dispatch(_name, _args):
                 if _name == "web_search":
                     return await llm_client.web_search_lookup(
@@ -695,6 +711,9 @@ async def chat_completions(request: ChatCompletionRequest):
                 if _name == letters_home.TOOL_NAME:
                     # The page id comes from chat_id here, never from the model.
                     return await letters_home.write(chat_id, _args.get("letter", ""))
+                if _name == computer_tasks.TOOL_NAME:
+                    # session_id comes from chat_id here, never from the model.
+                    return computer_tasks.queue(chat_id, _args.get("task", ""))
                 from app.services import notion_mcp as _nm
                 return await _nm.call_tool(_name, _args)
 

@@ -75,6 +75,14 @@ class Settings(BaseSettings):
     # character can only ever append to its own. Needs enable_notion_tools too.
     enable_letters_home: bool = False  # master switch (enable via .env)
 
+    # --- Computer use (tasks run by a worker on her Windows PC) ---
+    # See app/services/computer_tasks.py. Telegram turns only (not calls).
+    enable_computer_tool: bool = False  # master switch / kill switch
+    computer_token: str = ""            # bearer token shared with the worker and the bot
+    computer_worker_offline_after_s: int = 60   # no poll for this long = PC offline
+    computer_task_stale_after_s: int = 900      # claimed but unanswered -> failed
+    computer_max_pending: int = 3               # queued + running, across all characters
+
     # --- Character relational-state memory (backend-driven, cost-neutral) ---
     # Each character keeps ONE Notion page (a "relational memory") shared across
     # all of its chats (keyed by the session_id in request.user). The LLM never
