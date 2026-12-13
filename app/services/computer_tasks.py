@@ -36,6 +36,12 @@ _DB_FILE = Path(__file__).resolve().parents[2] / "data" / "computer_tasks.db"
 
 TOOL_NAME = "use_computer"
 
+# The Telegram bot opens every result-delivery prompt with this (see
+# _computer_result_prompt in telegram-messenger/bot.py; keep the two in step).
+# Those turns get no computer tool: the summary carries text read off the
+# screen, and a result must never be able to start the next task.
+RESULT_PROMPT_PREFIX = "[The task you sent to my computer"
+
 _lock = threading.Lock()
 _conn: Optional[sqlite3.Connection] = None
 
@@ -202,7 +208,12 @@ def save_result(task_id: int, ok: bool, summary: str,
 
 def undelivered() -> list[dict]:
     with _lock:
-        rows = _db().execute(
+        db = _db()
+        # Here too, not only in claim_next: a PC that died mid-task may never
+        # poll again, and she still has to hear that the task didn't finish.
+        _fail_stale(db)
+        db.commit()
+        rows = db.execute(
             "SELECT id, session_id, task, status, summary, screenshot_b64 FROM tasks "
             "WHERE status IN ('done','failed') AND delivered IS NULL ORDER BY id"
         ).fetchall()

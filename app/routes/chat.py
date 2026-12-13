@@ -408,7 +408,10 @@ async def chat_completions(request: ChatCompletionRequest):
 
         # Computer use: Telegram turns only. Calls send fast=true (jamie-call) and
         # never get the tool, so a task can't be started mid-call.
-        _computer = computer_tasks.is_enabled() and not _fast
+        # A result being reported back is a Telegram turn too, but never gets the
+        # tool, so one task can't chain into the next.
+        _computer = (computer_tasks.is_enabled() and not _fast
+                     and not user_message.startswith(computer_tasks.RESULT_PROMPT_PREFIX))
         if card_prompt and _computer:
             card_prompt = card_prompt + computer_tasks.card_note()
 
@@ -703,6 +706,11 @@ async def chat_completions(request: ChatCompletionRequest):
                     for _gk in list(notion_expand):
                         notion_expand[_gk] = _computer_tool + list(notion_expand[_gk])
 
+            # One computer task per reply. The loop keeps tools live across rounds
+            # and runs every call in a message, so the model can ask twice for the
+            # same thing, and the PC would really do it twice.
+            _computer_sent = []
+
             async def _agentic_dispatch(_name, _args):
                 if _name == "web_search":
                     return await llm_client.web_search_lookup(
@@ -712,8 +720,14 @@ async def chat_completions(request: ChatCompletionRequest):
                     # The page id comes from chat_id here, never from the model.
                     return await letters_home.write(chat_id, _args.get("letter", ""))
                 if _name == computer_tasks.TOOL_NAME:
+                    if _computer_sent:
+                        return ("A task was already sent in this reply, so nothing more "
+                                "was sent. Wait for its result.")
                     # session_id comes from chat_id here, never from the model.
-                    return computer_tasks.queue(chat_id, _args.get("task", ""))
+                    result = computer_tasks.queue(chat_id, _args.get("task", ""))
+                    if result.startswith("Sent"):
+                        _computer_sent.append(True)
+                    return result
                 from app.services import notion_mcp as _nm
                 return await _nm.call_tool(_name, _args)
 
