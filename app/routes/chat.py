@@ -2,6 +2,7 @@
 
 import logging
 import asyncio
+from datetime import datetime
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from typing import Optional
@@ -16,6 +17,8 @@ from app.core.config import settings
 from app.services import notion_state
 from app.services import letters_home
 from app.services import computer_tasks
+from app.services import inner_life
+from app.services import mcp_registry
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +115,43 @@ def _spawn_detached(coro) -> None:
     task = asyncio.create_task(coro)
     _detached.add(task)
     task.add_done_callback(_detached.discard)
+
+
+def _episodes_block(episodes: list) -> Optional[str]:
+    """Format retrieved (date, text, similarity) episodes for the prompt."""
+    if not episodes:
+        return None
+    lines = []
+    for day, text, _ in episodes:
+        try:
+            label = datetime.strptime(day, "%Y-%m-%d").strftime("%-d %b %Y")
+        except ValueError:
+            label = day or "Some time ago"
+        lines.append(f"- {label}: {text}")
+    return (
+        "## Moments you remember\n"
+        "Past moments with them that relate to what is happening now. They are your "
+        "own memories: bring one up only if it fits naturally, never list them, and "
+        "never mention notes or summaries.\n" + "\n".join(lines)
+    )
+
+
+async def _refresh_memory(chat_id: str, display_name: str, persona: Optional[str],
+                          memory_manager, llm_client) -> None:
+    """After a turn, in the background: new episodes if a run of messages is
+    complete, then the memory page, then (when the memory changed) the
+    character's inner life. All on the cheap model, never on the reply path."""
+    try:
+        if settings.enable_episodic_memory and await memory_manager.should_summarize(chat_id):
+            await memory_manager.create_summary(chat_id, llm_client)
+    except Exception as e:
+        logger.warning(f"Episode summarization failed for {chat_id}: {e}")
+    if not notion_state.is_enabled():
+        return
+    wrote = await notion_state.maybe_compact(chat_id, display_name, memory_manager, llm_client)
+    if wrote and inner_life.is_enabled():
+        await inner_life.update(chat_id, display_name, persona, memory_manager, llm_client,
+                                "after_chat")
 
 
 @router.post("/v1/chat/completions", response_model=ChatCompletionResponse)
@@ -258,10 +298,37 @@ async def chat_completions(request: ChatCompletionRequest):
         # three used to run one after another; now the two network reads happen
         # together while the embedding is computed off the event loop (it is a
         # blocking HTTP call, so on the loop it would stall the Notion reads).
+        async def _read_inner():
+            if not inner_life.is_enabled():
+                return None
+            try:
+                return await inner_life.read_block(chat_id)
+            except Exception as _in_err:
+                logger.warning(f"Inner life read failed, proceeding without: {_in_err}")
+                return None
+
         _state_task = asyncio.create_task(_read_own_state())
         _pile_task = asyncio.create_task(_read_pile())
+        _inner_task = asyncio.create_task(_read_inner())
         _query_embedding = await asyncio.to_thread(rag_engine.encode, user_message)
-        (state_block, state_display_name), pile_block = await asyncio.gather(_state_task, _pile_task)
+        (state_block, state_display_name), pile_block, inner_block = await asyncio.gather(
+            _state_task, _pile_task, _inner_task)
+
+        # Episodic memory: the past episodes closest to this message. A local
+        # vector scan over the chat's own episodes, no network call.
+        episodes_block = None
+        if settings.enable_episodic_memory:
+            try:
+                _episodes = await memory_manager.retrieve_episodes(
+                    chat_id, _query_embedding, settings.episodic_top_k,
+                    settings.episodic_min_similarity)
+                episodes_block = _episodes_block(_episodes)
+                if _episodes:
+                    logger.info("Episodes injected", extra={
+                        "chat_id": chat_id, "count": len(_episodes),
+                        "similarities": [round(e[2], 3) for e in _episodes]})
+            except Exception as _ep_err:
+                logger.warning(f"Episode retrieval failed, proceeding without: {_ep_err}")
 
         # A live voice call asks for the quick path (see the knowledge-base step).
         _fast = bool(getattr(request, "fast", False))
@@ -452,6 +519,10 @@ async def chat_completions(request: ChatCompletionRequest):
             volatile_parts.append(state_block)
         if pile_block:
             volatile_parts.append(pile_block)
+        if episodes_block:
+            volatile_parts.append(episodes_block)
+        if inner_block:
+            volatile_parts.append(inner_block)
         if emotional_context:
             volatile_parts.append(emotional_context)
         volatile_parts.append(f"## Retrieved Memory Context\n{rag_block}")
@@ -633,11 +704,10 @@ async def chat_completions(request: ChatCompletionRequest):
                                    "user_embedded": _embed_user, "asst_embedded": _embed_asst,
                                    "assistant_length": len(assistant_text)}
                         )
-                        # Refresh the character's persistent Notion memory in the
-                        # background (cheap model, off the Opus path).
-                        if notion_state.is_enabled():
-                            asyncio.create_task(notion_state.maybe_compact(
-                                chat_id, state_display_name, memory_manager, llm_client))
+                        # Episodes, memory page and inner life, in the background
+                        # (cheap model, off the Opus path).
+                        _spawn_detached(_refresh_memory(
+                            chat_id, state_display_name, persona, memory_manager, llm_client))
                 except Exception as store_err:
                     logger.error(f"Failed to store streaming embeddings: {store_err}")
 
@@ -711,6 +781,27 @@ async def chat_completions(request: ChatCompletionRequest):
             # same thing, and the PC would really do it twice.
             _computer_sent = []
 
+            # External MCP servers (added in /tools-admin): one small open_tools
+            # gateway naming the servers this character may use. A server's tool
+            # schemas are only sent after the model opens it, and they are ADDED
+            # to whatever is active. Kept after a Notion unlock too. Not offered
+            # on computer-result turns, for the same reason use_computer isn't:
+            # text read off the screen must not be able to drive more tools.
+            _mcp_gateway = []
+            if (mcp_registry.is_enabled()
+                    and not user_message.startswith(computer_tasks.RESULT_PROMPT_PREFIX)):
+                try:
+                    _mcp_gateway = mcp_registry.gateway_tool(chat_id)
+                except Exception as _mcp_err:
+                    logger.warning(f"MCP servers unavailable, proceeding without: {_mcp_err}")
+            if _mcp_gateway:
+                notion_tools = _mcp_gateway + list(notion_tools)
+                notion_expand = dict(notion_expand or {})
+                for _gk in list(notion_expand):
+                    notion_expand[_gk] = _mcp_gateway + list(notion_expand[_gk])
+                notion_expand[mcp_registry.GATEWAY_TOOL_NAME] = (
+                    lambda _a: mcp_registry.expand(chat_id, _a))
+
             async def _agentic_dispatch(_name, _args):
                 if _name == "web_search":
                     return await llm_client.web_search_lookup(
@@ -728,6 +819,9 @@ async def chat_completions(request: ChatCompletionRequest):
                     if result.startswith("Sent"):
                         _computer_sent.append(True)
                     return result
+                if _mcp_gateway and mcp_registry.owns(_name):
+                    # Access is re-checked inside call(); chat_id is from the request.
+                    return await mcp_registry.call(chat_id, _name, _args if isinstance(_args, dict) else {})
                 from app.services import notion_mcp as _nm
                 return await _nm.call_tool(_name, _args)
 
@@ -777,19 +871,10 @@ async def chat_completions(request: ChatCompletionRequest):
                 generate_embedding=_embed_asst
             )
             
-            # Step 8: Check if summarization needed
-            if await memory_manager.should_summarize(chat_id):
-                # Run summarization in background
-                asyncio.create_task(
-                    memory_manager.create_summary(chat_id, llm_client)
-                )
-                logger.info(f"Triggered background summarization for chat: {chat_id}")
-
-            # Refresh the character's persistent Notion memory in the background
+            # Step 8: episodes, memory page and inner life, in the background
             # (cheap model, off the Opus path — never blocks or bills the reply).
-            if notion_state.is_enabled():
-                asyncio.create_task(notion_state.maybe_compact(
-                    chat_id, state_display_name, memory_manager, llm_client))
+            _spawn_detached(_refresh_memory(
+                chat_id, state_display_name, persona, memory_manager, llm_client))
 
             logger.info(
                 f"Chat completion successful",

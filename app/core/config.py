@@ -83,6 +83,20 @@ class Settings(BaseSettings):
     computer_task_stale_after_s: int = 900      # claimed but unanswered -> failed
     computer_max_pending: int = 3               # queued + running, across all characters
 
+    # --- External MCP servers (added in the /tools-admin page) ---
+    # See app/services/mcp_registry.py. Characters get one small open_tools
+    # gateway listing the servers they may use; a server's tools are only sent
+    # after the model opens it.
+    enable_external_mcp: bool = False   # master switch / kill switch
+    mcp_admin_password: str = ""        # /tools-admin login; page is off while empty
+    mcp_secret_key: str = ""            # Fernet key for stored secrets; empty = data/mcp_secret.key
+    mcp_public_base_url: str = ""       # public https base the admin page is served on (OAuth callback base)
+    mcp_characters_file: str = "../telegram-messenger/persona_mapping.json"  # names + session ids for the access picker
+    mcp_stdio_sandbox: str = "bwrap"    # bwrap | none (none = unsandboxed, local testing only)
+    mcp_stdio_network: str = "isolated" # isolated (pasta: internet only, no host ports) | host
+    mcp_stdio_idle_minutes: int = 20    # stop an unused stdio server after this long
+    mcp_tool_timeout_s: int = 60        # one tool call
+
     # --- Character relational-state memory (backend-driven, cost-neutral) ---
     # Each character keeps ONE Notion page (a "relational memory") shared across
     # all of its chats (keyed by the session_id in request.user). The LLM never
@@ -94,7 +108,7 @@ class Settings(BaseSettings):
     character_state_compact_cooldown_min: int = 15  # min minutes between compactions per character
     character_state_compact_min_new_msgs: int = 6   # min new messages since last compaction before we bother
     character_state_recent_msgs: int = 30           # how many recent messages feed a compaction
-    character_state_max_inject_chars: int = 2400    # hard cap on the memory block injected into context (~600 tokens)
+    character_state_max_inject_chars: int = 4000    # hard cap on the memory block injected into context (~1,000 tokens); Bird's full memory is ~4,100
     character_state_rag_offset: bool = True         # trim RAG top_k when a memory block is present (keeps total tokens flat)
     character_state_rag_top_k_when_present: int = 1  # rag_top_k to use when a memory block is injected
     character_state_read_ttl_sec: int = 45          # in-process cache TTL for the memory read (avoids a Notion call every turn)
@@ -107,6 +121,25 @@ class Settings(BaseSettings):
     enable_pile_memory: bool = False                # master switch (enable via .env)
     pile_page_title: str = "The Pile — Shared Memory"
     pile_max_inject_chars: int = 1800               # cap on the pile block injected into context
+
+    # --- Episodic memory ("remember when") ---
+    # Every summarize_after_messages messages become one dated episode (cheap
+    # model, background), embedded and stored in the chat's own SQLite db. The
+    # episodes closest to the current message are injected into each reply.
+    enable_episodic_memory: bool = False            # master switch (enable via .env)
+    episodic_top_k: int = 2                         # episodes injected per reply
+    episodic_min_similarity: float = 0.30           # cosine floor; small talk scores ~0.2, real matches 0.3+
+    memory_user_name: str = ""                      # her name, used for her lines in episode prompts ("THEM" if empty)
+
+    # --- Inner life (per-character private state, auto-updated) ---
+    # One Notion page per character ("<Name> — Inner Life"): mood, what's on their
+    # mind about her, what to bring up next, what they've been up to. Rewritten by
+    # the cheap model after each memory compaction and at least once a day even
+    # when she hasn't talked to them. See app/services/inner_life.py.
+    enable_inner_life: bool = False                 # master switch (enable via .env)
+    inner_life_max_inject_chars: int = 1600         # cap on the block injected into context
+    inner_life_daily_hours: float = 24.0            # refresh a quiet character after this long
+    inner_life_check_minutes: float = 30.0          # how often the daily refresher looks
 
     # Phase 2: ChromaDB Configuration
     chromadb_path: str = "./data/chromadb"

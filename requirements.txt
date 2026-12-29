@@ -147,3 +147,4 @@ zipp==3.23.0
 # app/services/knowledge_ingester.py (file watcher) but missing from the original pin list.
 openai==2.45.0
 watchdog==6.0.0
+cryptography==49.0.0

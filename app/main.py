@@ -1,5 +1,6 @@
 """FastAPI application initialization with dependency injection."""
 
+import asyncio
 import logging
 import os
 import sys
@@ -16,7 +17,7 @@ from app.services.mancer_client import MancerClient
 from app.services.llm_provider import UnifiedLLMClient
 from app.services.rag_engine import RAGEngine
 from app.services.emotion_tracker import EmotionTracker
-from app.routes import chat, health, computer
+from app.routes import chat, health, computer, mcp_admin
 from app.services.knowledge_ingester import KnowledgeIngester
 
 # Phase 2 imports (conditional)
@@ -223,11 +224,17 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Startup failed: {e}", exc_info=True)
         raise
-    
+
+    # Keeps each character's inner life moving on even on days she doesn't
+    # talk to them (app/services/inner_life.py). Checks the flag each round.
+    from app.services import inner_life
+    inner_life_task = asyncio.create_task(inner_life.daily_loop(memory_manager, llm_client))
+
     yield
     
     # Shutdown
     logger.info("Shutting down...")
+    inner_life_task.cancel()
     try:
         if memory_manager:
             await memory_manager.close_all()
@@ -245,6 +252,10 @@ async def lifespan(app: FastAPI):
 
         if knowledge_ingester:
             knowledge_ingester.stop_watcher()
+
+        # Stop stdio MCP servers and close MCP sessions.
+        from app.services import mcp_registry
+        await mcp_registry.shutdown()
 
         logger.info("Shutdown complete")
     except Exception as e:
@@ -272,6 +283,7 @@ app.add_middleware(
 app.include_router(chat.router, tags=["chat"])
 app.include_router(health.router, tags=["health"])
 app.include_router(computer.router, tags=["computer"])
+app.include_router(mcp_admin.router, tags=["tools-admin"])
 
 
 @app.get("/")

@@ -69,6 +69,17 @@ INJECTION_PREAMBLE = (
 )
 
 
+# Every compaction must return all of these, in order. A reply missing one was
+# cut off or drifted from the format, and is thrown away (see _usable_doc).
+MEMORY_SECTIONS = (
+    "## Who we are to each other",
+    "## What I know about them",
+    "## Where things stand right now",
+    "## To remember / follow up on",
+    "## Recent moments",
+)
+
+
 def _compaction_system_prompt(char: str, user_ref: str) -> str:
     return (
         f"You maintain the private, persistent memory that the fictional character "
@@ -99,30 +110,38 @@ def _compaction_system_prompt(char: str, user_ref: str) -> str:
         f"concrete durable facts about them; the emotional throughline and anything "
         f"unresolved; promises or threads to follow up on; a short list of the most "
         f"meaningful recent moments.\n"
-        f"- Be concise and durable: keep the whole document under ~350 words, and "
-        f"trim the oldest/least important entries so \"Recent moments\" stays to "
-        f"about 6-8 items. Prefer signal over detail.\n"
+        f"- Hard size limits (the memory is cut off past "
+        f"{settings.character_state_max_inject_chars - 200:,} characters, so "
+        f"anything over the limits is lost): \"Who we are to each other\" is at "
+        f"most 3 sentences, rewritten fresh each time, never appended to; every "
+        f"other section is bullets of one line each, at most 12 bullets for what "
+        f"you know about them, 6 for where things stand, 6 to follow up on, and 6 "
+        f"recent moments (newest first). When a section is full, merge or drop the "
+        f"least important bullet. No bold or other "
+        f"emphasis.\n"
         f"- Output ONLY the updated memory as Markdown in EXACTLY this structure, "
-        f"with no preamble, no commentary, and no code fences:\n\n"
+        f"with every heading present, no preamble, no commentary, and no code "
+        f"fences:\n\n"
         f"# {char}'s memory of {user_ref}\n\n"
-        f"## Who we are to each other\n"
-        f"<1-3 sentences on the relationship and its current tone>\n\n"
-        f"## What I know about them\n"
+        f"{MEMORY_SECTIONS[0]}\n"
+        f"<at most 3 sentences on the relationship and its current tone>\n\n"
+        f"{MEMORY_SECTIONS[1]}\n"
         f"- <durable facts, preferences, life details>\n\n"
-        f"## Where things stand right now\n"
+        f"{MEMORY_SECTIONS[2]}\n"
         f"- <current mood between us, anything ongoing or unresolved>\n\n"
-        f"## To remember / follow up on\n"
+        f"{MEMORY_SECTIONS[3]}\n"
         f"- <promises, open threads, things to bring up next time>\n\n"
-        f"## Recent moments\n"
-        f"- <the most meaningful recent moments, newest first; ~6-8 max>"
+        f"{MEMORY_SECTIONS[4]}\n"
+        f"- <the most meaningful recent moments, newest first>"
     )
 
 
-def _compaction_user_prompt(existing: str, conversation: str) -> str:
+def _compaction_user_prompt(existing: str, conversation: str,
+                            label: str = "LATEST CONVERSATION (oldest to newest)") -> str:
     existing_block = existing.strip() if existing and existing.strip() else "(empty — this is the first time)"
     return (
         f"CURRENT MEMORY:\n{existing_block}\n\n"
-        f"LATEST CONVERSATION (oldest to newest):\n{conversation}\n\n"
+        f"{label}:\n{conversation}\n\n"
         f"Produce the updated memory now."
     )
 
@@ -146,12 +165,19 @@ def _pile_system_prompt(char: str, user_ref: str) -> str:
         f"Rules:\n"
         f"- Include only group-relevant things: {user_ref}'s life updates, shared events "
         f"and plans, group dynamics, things characters would tell each other. LEAVE OUT "
-        f"private one-on-one moments that only concern {char}.\n"
+        f"private one-on-one moments that only concern {char}. Never include "
+        f"romantic, sexual or physically intimate details, mental-health crises or "
+        f"suicidal feelings, medical details (diagnoses, labs, medication), or money "
+        f"troubles: {user_ref} shared those with one character, and they stay with "
+        f"that character. If the current shared memory already holds something that "
+        f"breaks these rules, remove it.\n"
         f"- Merge, do not replace. Keep what still holds; update what changed; add what's "
         f"new. Record ONLY what the conversation or current memory supports — never invent.\n"
-        f"- Third person, warm and concrete. Keep the whole document under ~300 words; trim "
-        f"the oldest/least important shared events so it stays tight.\n"
-        f"- If nothing group-relevant is new, return the current shared memory UNCHANGED.\n"
+        f"- Third person, warm and concrete, one line per bullet. Keep the whole document "
+        f"under {settings.pile_max_inject_chars - 200:,} characters (anything longer is cut "
+        f"off); trim the oldest/least important shared events so it stays tight.\n"
+        f"- If nothing group-relevant is new and nothing in it breaks these rules, "
+        f"return the current shared memory UNCHANGED.\n"
         f"- Output ONLY the shared memory as Markdown in EXACTLY this structure, no preamble "
         f"or code fences:\n\n"
         f"# The Pile — shared memory\n\n"
@@ -205,25 +231,36 @@ def _extract_text(result: dict) -> str:
 
 async def _call(name: str, arguments: dict) -> dict:
     """Run one Notion MCP tool and return the parsed JSON payload it produced
-    (Notion tools return their response object as JSON text)."""
+    (Notion tools return their response object as JSON text).
+
+    A Notion API error (404 unshared page, 400 bad body) comes back as a normal
+    tool result whose JSON is {"object": "error", ...}, not as isError. It is
+    raised here: before, a 404 page read as an empty memory and every write to
+    it was logged as a success."""
     res = await notion_mcp._rpc("tools/call", {"name": name, "arguments": arguments})
     if res.get("isError"):
         raise RuntimeError(f"{name} error: {_extract_text(res)[:200]}")
     text = _extract_text(res)
     try:
-        return json.loads(text)
+        obj = json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return {"_raw": text}
+    if isinstance(obj, dict) and obj.get("object") == "error":
+        raise RuntimeError(
+            f"{name} Notion {obj.get('status')} {obj.get('code')}: {str(obj.get('message'))[:160]}")
+    return obj
 
 
 def extract_character_name(persona: Optional[str], fallback: str) -> str:
-    """Best-effort character display name from the card ('You are Bird. ...')."""
+    """Best-effort character display name from the card. SillyTavern's main
+    prompt opens most cards with "Write Fen's next reply in a fictional chat";
+    the rest say "You are Jay."."""
     if persona:
-        m = re.search(r"\bYou are\s+([A-Z][\w'’.\- ]{0,40}?)[.,\n]", persona)
-        if m:
-            name = m.group(1).strip()
-            if name:
-                return name[:60]
+        for pattern in (r"\bWrite ([A-Z][\w'’.\- ]{0,40}?)'s next reply\b",
+                        r"\bYou are\s+([A-Z][\w'’.\- ]{0,40}?)[.,\n]"):
+            m = re.search(pattern, persona)
+            if m and m.group(1).strip():
+                return m.group(1).strip()[:60]
     return fallback
 
 
@@ -267,10 +304,12 @@ def _update_entry(chat_id: str, **fields) -> None:
 # Page lifecycle
 # --------------------------------------------------------------------------- #
 
-async def get_or_create_page_id(chat_id: str, display_name: str) -> Optional[str]:
-    """Return the character's state-page id, creating the page on first use.
-    Non-fatal: returns None on any failure so callers can proceed without state."""
-    entry = _get_entry(chat_id)
+async def get_or_create_page(key: str, title: str, lock: asyncio.Lock) -> Optional[str]:
+    """Return the page id stored under `key` in the page map, creating the page
+    (with this title, under the state parent) on first use. Shared by a
+    character's memory page, the pile, and each character's inner life page.
+    Non-fatal: returns None on any failure so callers can proceed without it."""
+    entry = _get_entry(key)
     if entry.get("page_id"):
         return entry["page_id"]
 
@@ -279,12 +318,11 @@ async def get_or_create_page_id(chat_id: str, display_name: str) -> Optional[str
         logger.warning("[state] no parent id configured (character_state_parent_id / notion_default_parent_id)")
         return None
 
-    async with _lock_for(chat_id):
+    async with lock:
         # Double-check after acquiring the lock.
-        entry = _get_entry(chat_id)
+        entry = _get_entry(key)
         if entry.get("page_id"):
             return entry["page_id"]
-        title = f"{display_name} — Relational Memory"
         try:
             obj = await _call("API-post-page", {
                 "parent": {"data_source_id": parent},
@@ -292,21 +330,27 @@ async def get_or_create_page_id(chat_id: str, display_name: str) -> Optional[str
             })
             page_id = obj.get("id")
             if not page_id:
-                logger.warning(f"[state] create returned no id for {chat_id}: {str(obj)[:200]}")
+                logger.warning(f"[state] create returned no id for {key}: {str(obj)[:200]}")
                 return None
             _update_entry(
-                chat_id,
+                key,
                 page_id=page_id,
                 title=title,
                 created_ts=time.time(),
                 last_compaction_ts=0.0,
                 msgs_at_last_compaction=0,
             )
-            logger.info(f"[state] created memory page for {chat_id} ({display_name}) -> {page_id}")
+            logger.info(f"[state] created page for {key} ({title}) -> {page_id}")
             return page_id
         except Exception as e:
-            logger.warning(f"[state] create page failed for {chat_id}: {e}")
+            logger.warning(f"[state] create page failed for {key}: {e}")
             return None
+
+
+async def get_or_create_page_id(chat_id: str, display_name: str) -> Optional[str]:
+    """The character's memory page id, creating the page on first use."""
+    return await get_or_create_page(
+        chat_id, f"{display_name} — Relational Memory", _lock_for(chat_id))
 
 
 async def _read_markdown(page_id: str) -> str:
@@ -366,31 +410,7 @@ def build_injection_block(markdown: Optional[str]) -> Optional[str]:
 
 async def get_or_create_pile_page() -> Optional[str]:
     """Return the shared pile page id, creating it once. Non-fatal (None on fail)."""
-    entry = _get_entry(PILE_KEY)
-    if entry.get("page_id"):
-        return entry["page_id"]
-    parent = _parent_id()
-    if not parent:
-        return None
-    async with _pile_lock:
-        entry = _get_entry(PILE_KEY)
-        if entry.get("page_id"):
-            return entry["page_id"]
-        try:
-            obj = await _call("API-post-page", {
-                "parent": {"data_source_id": parent},
-                "properties": {"Name": {"title": [{"text": {"content": settings.pile_page_title}}]}},
-            })
-            page_id = obj.get("id")
-            if not page_id:
-                return None
-            _update_entry(PILE_KEY, page_id=page_id, title=settings.pile_page_title,
-                          created_ts=time.time(), last_compaction_ts=0.0)
-            logger.info(f"[state] created shared pile page -> {page_id}")
-            return page_id
-        except Exception as e:
-            logger.warning(f"[state] create pile page failed: {e}")
-            return None
+    return await get_or_create_page(PILE_KEY, settings.pile_page_title, _pile_lock)
 
 
 def build_pile_block(markdown: Optional[str]) -> Optional[str]:
@@ -421,8 +441,72 @@ def _conversation_text(messages: list[dict], per_msg_cap: int = 600) -> str:
     return "\n".join(lines)
 
 
+def usable_doc(response, required: tuple = (), min_sections: int = 0) -> Optional[str]:
+    """The cheap model's Markdown, or None when it must not overwrite a page.
+
+    A reply that hit max_tokens is cut off mid-document. Saving it used to wipe
+    the sections after the cut, and the next compaction then merged into the
+    damaged copy, so the loss compounded."""
+    choice = response.choices[0]
+    if choice.finish_reason == "length":
+        return None
+    doc = (choice.message.content or "").strip()
+    # Strip accidental code fences.
+    if doc.startswith("```"):
+        doc = doc.strip("`")
+        doc = doc.split("\n", 1)[-1] if "\n" in doc else doc
+        doc = doc.strip()
+    if len(doc) < 40 or "# " not in doc:
+        return None
+    if any(h not in doc for h in required):
+        return None
+    if doc.count("\n## ") < min_sections:
+        return None
+    return doc
+
+
+def _user_ref(user_ref: Optional[str]) -> str:
+    return user_ref or settings.memory_user_name or "the user"
+
+
+async def compact_memory(display_name: str, existing: str, conversation: str, llm_client,
+                         user_ref: Optional[str] = None,
+                         label: str = "LATEST CONVERSATION (oldest to newest)") -> Optional[str]:
+    """One cheap-model merge of `conversation` into the memory doc `existing`.
+    Returns the new doc, or None if the reply can't be trusted."""
+    user_ref = _user_ref(user_ref)
+    messages = [
+        {"role": "system", "content": _compaction_system_prompt(display_name, user_ref)},
+        {"role": "user", "content": _compaction_user_prompt(existing, conversation, label)},
+    ]
+    params = dict(model=settings.character_state_model, temperature=0.2, max_tokens=1500,
+                  top_p=1.0, web_search=False)  # a memory must never absorb live web facts
+    doc = usable_doc(await llm_client.chat_completion(messages=messages, **params),
+                     required=MEMORY_SECTIONS)
+    return await _tighten(doc, settings.character_state_max_inject_chars, messages, params,
+                          llm_client, required=MEMORY_SECTIONS)
+
+
+async def _tighten(doc: Optional[str], limit: int, messages: list, params: dict, llm_client,
+                   required: tuple = (), min_sections: int = 0) -> Optional[str]:
+    """Haiku tends to overrun the size limits in the prompt, and everything past
+    the injection cap never reaches the character, so an oversized doc gets one
+    rewrite asking for it to be tightened. The shorter usable one wins."""
+    if not doc or len(doc) <= limit:
+        return doc
+    tighter = usable_doc(await llm_client.chat_completion(messages=messages + [
+        {"role": "assistant", "content": doc},
+        {"role": "user", "content": (
+            f"That is {len(doc)} characters; anything past {limit} is lost. Rewrite it "
+            f"under {limit - 300} characters with the same headings: shorten bullets, "
+            f"merge overlapping ones, drop the least important, and don't repeat the "
+            f"same thing in two sections.")},
+    ], **params), required=required, min_sections=min_sections)
+    return tighter if tighter and len(tighter) < len(doc) else doc
+
+
 async def maybe_compact(chat_id: str, display_name: str, memory_manager, llm_client,
-                        user_ref: str = "the user") -> bool:
+                        user_ref: Optional[str] = None) -> bool:
     """Background: refresh the character's memory page with a cheap model if
     enough new conversation has accrued. Never raises. Returns True if it wrote."""
     if not is_enabled():
@@ -451,6 +535,10 @@ async def maybe_compact(chat_id: str, display_name: str, memory_manager, llm_cli
             total = await memory_manager.get_message_count(chat_id)
             if total - int(entry.get("msgs_at_last_compaction", 0) or 0) < min_new:
                 return False
+            # Stamp the attempt, not just a success: a page Notion refuses (or a
+            # model that keeps overrunning) is then retried once per cooldown
+            # instead of costing a cheap-model call on every turn.
+            _update_entry(chat_id, last_compaction_ts=now)
 
             messages = await memory_manager.get_recent_messages(
                 chat_id, limit=settings.character_state_recent_msgs)
@@ -459,68 +547,50 @@ async def maybe_compact(chat_id: str, display_name: str, memory_manager, llm_cli
                 return False
             existing = await read_state(chat_id, force_fresh=True) or ""
 
-            sys_prompt = _compaction_system_prompt(display_name, user_ref)
-            usr_prompt = _compaction_user_prompt(existing, convo)
-            response = await llm_client.chat_completion(
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": usr_prompt},
-                ],
-                model=settings.character_state_model,
-                temperature=0.2,
-                max_tokens=900,
-                top_p=1.0,
-                web_search=False,  # a memory must never absorb live web facts
-            )
-            new_doc = (response.choices[0].message.content or "").strip()
-            # Guardrails: never overwrite a good doc with junk/refusals/truncation.
-            if len(new_doc) < 40 or "# " not in new_doc:
+            new_doc = await compact_memory(display_name, existing, convo, llm_client, user_ref)
+            if not new_doc:
                 logger.warning(f"[state] compaction produced unusable doc for {chat_id}; keeping old")
                 return False
-            # Strip accidental code fences.
-            if new_doc.startswith("```"):
-                new_doc = new_doc.strip("`")
-                new_doc = new_doc.split("\n", 1)[-1] if "\n" in new_doc else new_doc
 
             await _write_markdown(page_id, new_doc)
             _read_cache[chat_id] = (new_doc, time.monotonic() + settings.character_state_read_ttl_sec)
-            _update_entry(chat_id, last_compaction_ts=now, msgs_at_last_compaction=total)
+            _update_entry(chat_id, msgs_at_last_compaction=total)
             logger.info(
                 "[state] compacted memory",
                 extra={"chat_id": chat_id, "chars": len(new_doc), "messages_seen": len(messages)},
             )
             # Also fold group-relevant developments into the shared pile memory.
             if settings.enable_pile_memory:
-                await _update_pile(display_name, convo, llm_client, user_ref)
+                await update_pile(display_name, convo, llm_client, user_ref)
             return True
     except Exception as e:
         logger.warning(f"[state] compaction failed for {chat_id}: {e}")
         return False
 
 
-async def _update_pile(display_name: str, convo: str, llm_client, user_ref: str) -> None:
+async def update_pile(display_name: str, convo: str, llm_client, user_ref: Optional[str] = None) -> None:
     """Merge group-relevant developments from a character's recent conversation into
     the shared pile page. Cheap model, serialised by _pile_lock. Never raises."""
+    user_ref = _user_ref(user_ref)
     try:
         page_id = await get_or_create_pile_page()
         if not page_id:
             return
         async with _pile_lock:
             existing = await read_state(PILE_KEY, force_fresh=True) or ""
-            resp = await llm_client.chat_completion(
-                messages=[
-                    {"role": "system", "content": _pile_system_prompt(display_name, user_ref)},
-                    {"role": "user", "content": _pile_user_prompt(existing, display_name, convo)},
-                ],
-                model=settings.character_state_model,
-                temperature=0.2, max_tokens=800, top_p=1.0, web_search=False,
-            )
-            new_doc = (resp.choices[0].message.content or "").strip()
-            if len(new_doc) < 40 or "# " not in new_doc:
+            messages = [
+                {"role": "system", "content": _pile_system_prompt(display_name, user_ref)},
+                {"role": "user", "content": _pile_user_prompt(existing, display_name, convo)},
+            ]
+            params = dict(model=settings.character_state_model, temperature=0.2,
+                          max_tokens=1200, top_p=1.0, web_search=False)
+            new_doc = usable_doc(await llm_client.chat_completion(messages=messages, **params),
+                                 min_sections=4)
+            new_doc = await _tighten(new_doc, settings.pile_max_inject_chars, messages, params,
+                                     llm_client, min_sections=4)
+            if not new_doc:
+                logger.warning(f"[state] pile update produced unusable doc ({display_name}); keeping old")
                 return
-            if new_doc.startswith("```"):
-                new_doc = new_doc.strip("`")
-                new_doc = new_doc.split("\n", 1)[-1] if "\n" in new_doc else new_doc
             if new_doc.strip() == existing.strip():
                 return  # nothing group-relevant changed
             await _write_markdown(page_id, new_doc)

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#EDEFF2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14171C" media="(prefers-color-scheme: dark)">
+<title>Character Tools</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&display=swap">
+<link rel="stylesheet" href="/tools-admin/assets/app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar" id="topbar" hidden>
+  <div class="topbar-inner">
+    <h1 class="brand">Character tools</h1>
+    <div class="topbar-actions">
+      <button type="button" id="add-btn" class="btn primary">Add a server</button>
+      <button type="button" id="logout-btn" class="btn ghost">Sign out</button>
+    </div>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+  <div id="login-view" class="login" hidden>
+    <form id="login-form" class="login-card" novalidate>
+      <h1>Character tools</h1>
+      <p class="muted">Connect outside tool servers and choose which characters can use them.</p>
+      <label for="login-password">Admin password</label>
+      <input id="login-password" type="password" autocomplete="current-password" required>
+      <p id="login-error" class="field-error" role="alert"></p>
+      <button type="submit" class="btn primary wide">Sign in</button>
+    </form>
+  </div>
+
+  <div id="app-view" class="layout" hidden>
+    <nav class="roster" aria-label="Servers">
+      <h2 class="roster-title">Servers</h2>
+      <ul id="server-list" class="server-list"></ul>
+      <p id="empty-roster" class="muted empty-roster" hidden>No servers yet. Add one to give characters new abilities.</p>
+    </nav>
+    <section id="detail" class="detail" aria-label="Server details"></section>
+  </div>
+
+  <dialog id="add-dialog" aria-labelledby="add-title">
+    <form id="add-form" method="dialog" novalidate>
+      <div class="dialog-head">
+        <h2 id="add-title">Add a server</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <fieldset class="segmented">
+        <legend>How is it reached?</legend>
+        <label><input type="radio" name="kind" value="remote" checked> By web address</label>
+        <label><input type="radio" name="kind" value="stdio"> By running a command</label>
+      </fieldset>
+
+      <label for="add-name">Name</label>
+      <input id="add-name" autocomplete="off" name="name" maxlength="60" required placeholder="e.g. GitHub">
+
+      <div data-kind="remote">
+        <label for="add-url">Server URL</label>
+        <input id="add-url" autocomplete="off" name="url" type="url" inputmode="url" placeholder="https://example.com/mcp">
+        <p class="hint">The full MCP endpoint, usually ending in /mcp or /sse. We'll work out whether it needs a sign-in or a token.</p>
+      </div>
+
+      <div data-kind="stdio" hidden>
+        <label for="add-command">Command</label>
+        <input id="add-command" autocomplete="off" name="command" placeholder="npx -y @modelcontextprotocol/server-github" spellcheck="false" autocapitalize="off">
+        <p class="hint">Runs on the server in a sandbox with no access to this app's files. npx works; uvx isn't installed.</p>
+        <div class="env-block">
+          <span class="label-like" id="add-env-label">Environment variables</span>
+          <div id="add-env" class="env-rows" aria-labelledby="add-env-label"></div>
+          <button type="button" class="btn small ghost" id="add-env-row">Add a variable</button>
+        </div>
+      </div>
+
+      <label for="add-desc">What it's for <span class="optional">(optional)</span></label>
+      <input id="add-desc" autocomplete="off" name="description" maxlength="200" placeholder="e.g. Read and file issues in Jamie's repos">
+      <p class="hint">Characters see this one line when deciding whether to open the server.</p>
+
+      <fieldset>
+        <legend>Who can use it</legend>
+        <div id="add-access" class="chips"></div>
+      </fieldset>
+
+      <p id="add-error" class="field-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn primary" id="add-submit">Add and check</button>
+      </div>
+    </form>
+  </dialog>
+</main>
+
+
+
+<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+<script src="/tools-admin/assets/app.js"></script>
+</body>
+</html>

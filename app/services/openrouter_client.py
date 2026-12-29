@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 import httpx
-from typing import List, Dict, AsyncGenerator, Optional
+from typing import Any, List, Dict, AsyncGenerator, Optional
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -393,25 +393,64 @@ class OpenRouterClient:
         max_tokens: int = 800,
         top_p: float = 1.0,
         max_iters: int = 5,
-        expand_tools: Optional[Dict[str, List[Dict]]] = None,
+        expand_tools: Optional[Dict[str, Any]] = None,
     ) -> ChatCompletionResponse:
         """Tool-calling loop: let the model call `tools` (run via the async
         `tool_executor(name, args) -> str`) until it returns a final answer.
         Returns a normal ChatCompletionResponse so SillyTavern is unchanged.
         If the loop hits max_iters, force one final tool-free answer.
 
-        `expand_tools` maps a lightweight "gateway" tool name -> the fuller tool
-        list to switch to once the model calls it. This lets us offer a tiny
-        unlock tool by default and only pay for heavy tool schemas on the rare
-        turns the model actually asks for them (lazy/layered loading)."""
+        `expand_tools` maps a lightweight "gateway" tool name -> what to unlock
+        once the model calls it. This lets us offer a tiny unlock tool by
+        default and only pay for heavy tool schemas on the rare turns the model
+        actually asks for them (lazy/layered loading). A value is either:
+          * a list: REPLACES the base tool set (the open_notion gateway), or
+          * an async callable(args) -> list: tools ADDED on top of whatever is
+            active (open_tools(server) for external MCP servers).
+        A round whose calls are all gateway calls doesn't count against
+        max_iters (opening a server isn't real work), within a hard cap of
+        max_iters + 3 rounds in total."""
         convo = list(messages)
-        active_tools = tools
+        base_tools = tools
+        added_tools: List[Dict] = []
+
+        def _active() -> List[Dict]:
+            seen, out = set(), []
+            for t in list(base_tools) + added_tools:
+                n = (t.get("function") or {}).get("name")
+                if n in seen:
+                    continue
+                seen.add(n)
+                out.append(t)
+            return out
+
         last_usage: dict = {}
-        for round_idx in range(max_iters):
-            raw = await self._agentic_raw_call(
-                convo, tools=active_tools, model=model,
-                temperature=temperature, max_tokens=max_tokens, top_p=top_p,
-            )
+        real_rounds = 0
+        total_rounds = 0
+        while real_rounds < max_iters and total_rounds < max_iters + 3:
+            total_rounds += 1
+            round_idx = total_rounds - 1
+            try:
+                raw = await self._agentic_raw_call(
+                    convo, tools=_active(), model=model,
+                    temperature=temperature, max_tokens=max_tokens, top_p=top_p,
+                )
+            except httpx.HTTPStatusError as e:
+                # Tools unlocked from an external server can carry a schema the
+                # provider rejects (400 for the WHOLE request). Drop them and
+                # carry on, so one bad server can't stop a character replying.
+                if e.response.status_code != 400 or not added_tools:
+                    raise
+                logger.warning("Provider rejected unlocked tools; continuing without them",
+                               extra={"tools": [(t.get("function") or {}).get("name") for t in added_tools],
+                                      "error": e.response.text[:300]})
+                added_tools.clear()
+                convo.append({
+                    "role": "user",
+                    "content": "[The tools from the server you opened couldn't be loaded, so "
+                               "they aren't available. Reply without them.]",
+                })
+                continue
             msg = raw["message"]
             last_usage = raw["usage"] or last_usage
             tool_calls = msg.get("tool_calls") or []
@@ -439,12 +478,24 @@ class OpenRouterClient:
                     "tool_call_id": tc.get("id"),
                     "content": str(result)[:8000],
                 })
-                # Lazy expansion: once the model calls the gateway tool, swap in
-                # the fuller tool set so subsequent rounds can actually use it.
+                # Lazy expansion: once the model calls a gateway tool, unlock
+                # its tools so subsequent rounds can actually use them.
                 if expand_tools and name in expand_tools:
-                    active_tools = expand_tools[name]
-            logger.info("Notion tool round executed",
-                        extra={"round": round_idx + 1, "calls": len(tool_calls)})
+                    unlock = expand_tools[name]
+                    if callable(unlock):
+                        try:
+                            added_tools.extend(await unlock(args) or [])
+                        except Exception as e:
+                            logger.warning(f"Unlocking tools for {name} failed: {e}")
+                    else:
+                        base_tools = unlock
+            gateway_only = bool(expand_tools) and all(
+                ((tc.get("function") or {}).get("name", "") in expand_tools) for tc in tool_calls)
+            if not gateway_only:
+                real_rounds += 1
+            logger.info("Tool round executed",
+                        extra={"round": round_idx + 1, "calls": len(tool_calls),
+                               "gateway_only": gateway_only})
         # Exhausted iterations — force a final, tool-free answer. Nudge explicitly
         # so the model stops emitting tool calls and actually replies in character:
         # without this, a conversation that ends on tool results can come back as an

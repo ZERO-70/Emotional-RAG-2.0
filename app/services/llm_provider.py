@@ -1,7 +1,7 @@
 """LLM Provider abstraction - unified interface for Gemini and Mancer."""
 
 import logging
-from typing import List, Dict, AsyncGenerator, Optional, Union
+from typing import Any, List, Dict, AsyncGenerator, Optional, Union
 from abc import ABC, abstractmethod
 
 from app.models.chat import ChatCompletionResponse, ModelInfo
@@ -158,7 +158,7 @@ class UnifiedLLMClient:
         max_tokens: int = 800,
         top_p: float = 1.0,
         max_iters: int = 5,
-        expand_tools: Optional[Dict[str, List[Dict]]] = None,
+        expand_tools: Optional[Dict[str, Any]] = None,
     ) -> ChatCompletionResponse:
         """Run a provider-native tool-calling loop if the underlying provider
         supports it (currently OpenRouter); otherwise fall back to a normal

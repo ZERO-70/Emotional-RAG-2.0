@@ -64,6 +64,11 @@ class MemoryManager:
         
         # Session metadata
         self.session_metadata: Dict[str, Dict] = {}
+
+        # Episodic memory: one summary in flight per chat, and each chat's
+        # episode vectors cached until a new episode lands.
+        self._summary_locks: Dict[str, asyncio.Lock] = {}
+        self._episode_cache: Dict[str, tuple] = {}
         
         storage_backend = "ChromaDB" if chromadb_store else "SQLite BLOB"
         logger.info(f"Memory manager initialized (storage: {storage_backend})")
@@ -123,6 +128,22 @@ class MemoryManager:
             )
         """)
         
+        # Episodic memory columns, added to databases created before them.
+        # end_msg_id is the last message an episode covers: episodes tile the
+        # history in fixed runs of summarize_after_messages, and the unique index
+        # makes a second summary of the same run (backfill script racing the
+        # app) a no-op instead of a duplicate.
+        async with conn.execute("PRAGMA table_info(summaries)") as cursor:
+            summary_cols = {row[1] for row in await cursor.fetchall()}
+        for col, col_type in (("end_msg_id", "INTEGER"), ("episode_date", "TEXT"),
+                              ("embedding", "BLOB")):
+            if col not in summary_cols:
+                await conn.execute(f"ALTER TABLE summaries ADD COLUMN {col} {col_type}")
+        await conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_summaries_end_msg
+            ON summaries(end_msg_id)
+        """)
+
         # Create indexes
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_messages_chat_id 
@@ -633,147 +654,151 @@ class MemoryManager:
             
             return formatted
     
+    async def _last_summarized_id(self, conn: aiosqlite.Connection) -> int:
+        """Id of the last message covered by an episode (0 if none yet)."""
+        async with conn.execute(
+            "SELECT COALESCE(MAX(end_msg_id), 0) FROM summaries"
+        ) as cursor:
+            row = await cursor.fetchone()
+        return int(row[0] or 0)
+
     async def should_summarize(self, chat_id: str) -> bool:
-        """Check if conversation should be summarized."""
-        message_count = await self.get_message_count(chat_id)
-        
-        # Get last summary point
+        """True once a full run of unsummarized messages has built up."""
         conn = await self.get_db_connection(chat_id)
-        async with conn.execute("""
-            SELECT MAX(id) as last_summary_id FROM summaries WHERE chat_id = ?
-        """, (chat_id,)) as cursor:
+        last_end = await self._last_summarized_id(conn)
+        async with conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE id > ?", (last_end,)
+        ) as cursor:
             row = await cursor.fetchone()
-            last_summary_id = row["last_summary_id"] if row else 0
-        
-        # Count messages since last summary
-        async with conn.execute("""
-            SELECT COUNT(*) as count FROM messages
-            WHERE chat_id = ? AND id > ?
-        """, (chat_id, last_summary_id or 0)) as cursor:
-            row = await cursor.fetchone()
-            messages_since_summary = row["count"] if row else 0
-        
-        should_summarize = messages_since_summary >= settings.summarize_after_messages
-        
-        logger.debug(
-            f"Summarization check: {messages_since_summary}/{settings.summarize_after_messages}",
-            extra={
-                "chat_id": chat_id,
-                "should_summarize": should_summarize
-            }
-        )
-        
-        return should_summarize
-    
-    async def create_summary(
-        self,
-        chat_id: str,
-        gemini_client,
-        message_range: Tuple[int, int] = None
-    ) -> Optional[str]:
-        """
-        Create conversation summary using Gemini.
-        
-        Args:
-            chat_id: Chat session ID
-            gemini_client: Gemini client for summarization
-            message_range: Optional (start_id, end_id) tuple
-            
-        Returns:
-            Summary text
-        """
-        conn = await self.get_db_connection(chat_id)
-        
-        # Get messages to summarize
-        if message_range:
-            start_id, end_id = message_range
-            query = """
-                SELECT id, role, content, emotional_state
-                FROM messages
-                WHERE chat_id = ? AND id BETWEEN ? AND ?
-                ORDER BY id
-            """
-            params = (chat_id, start_id, end_id)
-        else:
-            # Summarize oldest unsummarized messages
-            async with conn.execute("""
-                SELECT MAX(id) as last_id FROM summaries WHERE chat_id = ?
-            """, (chat_id,)) as cursor:
-                row = await cursor.fetchone()
-                last_summary_id = row["last_id"] if row else 0
-            
-            query = """
-                SELECT id, role, content, emotional_state
-                FROM messages
-                WHERE chat_id = ? AND id > ?
-                ORDER BY id
-                LIMIT ?
-            """
-            params = (chat_id, last_summary_id, settings.summarize_after_messages)
-        
-        async with conn.execute(query, params) as cursor:
-            rows = await cursor.fetchall()
-        
-        if not rows:
-            return None
-        
-        # Build conversation text
-        conversation_lines = []
+        return int(row[0] or 0) >= settings.summarize_after_messages
+
+    async def create_summary(self, chat_id: str, llm_client, max_chunks: int = 5) -> int:
+        """Summarize the pending runs of messages into episodes, oldest first.
+
+        Each run is the next summarize_after_messages messages after the last
+        episode, so the runs line up with what the backfill script produces.
+        Returns how many episodes were written."""
+        lock = self._summary_locks.setdefault(chat_id, asyncio.Lock())
+        if lock.locked():
+            return 0  # one pass already running for this chat
+        written = 0
+        async with lock:
+            from app.services.notion_state import extract_character_name
+            char_name = extract_character_name(await self.get_persona(chat_id), chat_id)
+            conn = await self.get_db_connection(chat_id)
+            size = settings.summarize_after_messages
+            for _ in range(max_chunks):
+                last_end = await self._last_summarized_id(conn)
+                async with conn.execute(
+                    "SELECT id, role, content, timestamp FROM messages "
+                    "WHERE id > ? ORDER BY id LIMIT ?", (last_end, size)
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                if len(rows) < size:
+                    break
+                if not await self.summarize_chunk(chat_id, rows, llm_client, char_name):
+                    break
+                written += 1
+        return written
+
+    async def summarize_chunk(self, chat_id: str, rows, llm_client, char_name: str) -> Optional[str]:
+        """Write one episode for `rows` (id, role, content, timestamp), embed it,
+        and store it. Returns the episode text, or None if it couldn't be made."""
+        them = settings.memory_user_name or "THEM"
+        lines = []
         for row in rows:
-            role_label = row["role"].upper()
-            content = row["content"]
-            emotion = f" [{row['emotional_state']}]" if row["emotional_state"] else ""
-            conversation_lines.append(f"{role_label}{emotion}: {content}")
-        
-        conversation_text = "\n".join(conversation_lines)
-        
-        # Create summarization prompt
-        summary_prompt = f"""Summarize the following conversation, preserving:
-1. Key emotional moments and their context
-2. Important facts, decisions, and revelations
-3. Character development and relationship dynamics
-4. Unresolved topics or ongoing threads
+            speaker = char_name if row["role"] == "assistant" else them
+            content = (row["content"] or "").strip().replace("\n", " ")
+            if len(content) > 1500:
+                content = content[:1500] + "…"
+            lines.append(f"{speaker}: {content}")
+        first_day = str(rows[0]["timestamp"] or "")[:10]
+        last_day = str(rows[-1]["timestamp"] or "")[:10]
+        span = first_day if first_day == last_day else f"{first_day} to {last_day}"
 
-Keep the summary under 200 words and maintain narrative flow.
-
-CONVERSATION:
-{conversation_text}
-
-SUMMARY:"""
-        
         try:
-            # Call Gemini for summary
-            response = await gemini_client.chat_completion(
-                messages=[{"role": "user", "content": summary_prompt}],
-                temperature=0.3,  # Lower temperature for factual summary
-                max_tokens=300
+            response = await llm_client.chat_completion(
+                messages=[
+                    {"role": "system", "content": (
+                        f"You write entries in the private memory of {char_name}, a fictional "
+                        f"character, about time spent with the person they talk to (shown as "
+                        f"{them}). Each entry covers one stretch of their conversation.")},
+                    {"role": "user", "content": (
+                        f"Conversation from {span}, oldest to newest:\n" + "\n".join(lines) +
+                        "\n\nWrite this stretch as one memory entry: 2 to 4 sentences, under 90 "
+                        "words, third person, past tense. Say what actually happened and what it "
+                        "meant between them: concrete details (what was said, done, decided or "
+                        "felt), names, and anything promised. Use the person's name if the "
+                        "conversation makes it clear, and never write a speaker label as a name. "
+                        "Record only what the conversation shows, never invent. No preamble, "
+                        "heading or date.")},
+                ],
+                model=settings.character_state_model,
+                temperature=0.2,
+                max_tokens=400,
+                top_p=1.0,
+                web_search=False,
             )
-            
-            summary_text = response.choices[0].message.content
-            
-            # Store summary
-            message_range_str = f"{rows[0]['id']}-{rows[-1]['id']}"
-            await conn.execute("""
-                INSERT INTO summaries (chat_id, summary_text, message_range)
-                VALUES (?, ?, ?)
-            """, (chat_id, summary_text, message_range_str))
-            
-            await conn.commit()
-            
-            logger.info(
-                f"Created summary for chat: {chat_id}",
-                extra={
-                    "message_range": message_range_str,
-                    "summary_length": len(summary_text)
-                }
-            )
-            
-            return summary_text
-            
+            choice = response.choices[0]
+            text_lines = (choice.message.content or "").strip().splitlines()
+            # Drop a heading the model sometimes adds ("# Private Memory - Fen").
+            while text_lines and (text_lines[0].lstrip().startswith("#") or not text_lines[0].strip()):
+                text_lines.pop(0)
+            text = "\n".join(text_lines).strip()
+            if choice.finish_reason == "length" or len(text) < 20:
+                logger.warning("Episode summary unusable", extra={"chat_id": chat_id,
+                               "finish_reason": choice.finish_reason, "chars": len(text)})
+                return None
+            embedding = await asyncio.to_thread(self.rag_engine.encode, f"{first_day}: {text}")
         except Exception as e:
-            logger.error(f"Summarization failed: {e}")
+            logger.error(f"Summarization failed for {chat_id}: {e}")
             return None
-    
+
+        conn = await self.get_db_connection(chat_id)
+        await conn.execute(
+            "INSERT OR IGNORE INTO summaries "
+            "(chat_id, summary_text, message_range, end_msg_id, episode_date, embedding) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (chat_id, text, f"{rows[0]['id']}-{rows[-1]['id']}", rows[-1]["id"], first_day,
+             self.rag_engine.embedding_to_bytes(embedding)),
+        )
+        await conn.commit()
+        logger.info(f"Created summary for chat: {chat_id}",
+                    extra={"message_range": f"{rows[0]['id']}-{rows[-1]['id']}",
+                           "episode_date": first_day, "summary_length": len(text)})
+        return text
+
+    async def retrieve_episodes(self, chat_id: str, query_embedding: np.ndarray,
+                                top_k: int, min_similarity: float) -> List[Tuple[str, str, float]]:
+        """The episodes closest to the query, as (date, text, similarity) in date
+        order. A plain cosine scan: even Bird's whole history is ~1,200 vectors."""
+        conn = await self.get_db_connection(chat_id)
+        async with conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM summaries WHERE embedding IS NOT NULL"
+        ) as cursor:
+            signature = tuple(await cursor.fetchone())
+        if signature[0] == 0:
+            return []
+        cached = self._episode_cache.get(chat_id)
+        if cached is None or cached[0] != signature:
+            async with conn.execute(
+                "SELECT episode_date, summary_text, embedding FROM summaries "
+                "WHERE embedding IS NOT NULL ORDER BY end_msg_id"
+            ) as cursor:
+                rows = await cursor.fetchall()
+            matrix = np.stack([self.rag_engine.bytes_to_embedding(r["embedding"]) for r in rows])
+            matrix = matrix / np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-8)
+            cached = (signature, [(r["episode_date"] or "", r["summary_text"]) for r in rows], matrix)
+            self._episode_cache[chat_id] = cached
+        _, episodes, matrix = cached
+
+        query = np.asarray(query_embedding, dtype=np.float32)
+        query = query / max(float(np.linalg.norm(query)), 1e-8)
+        sims = matrix @ query
+        best = [int(i) for i in np.argsort(-sims)[:top_k] if sims[int(i)] >= min_similarity]
+        best.sort()  # rows are in history order, so this is date order
+        return [(episodes[i][0], episodes[i][1], float(sims[i])) for i in best]
+
     async def get_summaries(self, chat_id: str, limit: int = 3) -> List[str]:
         """Get recent conversation summaries."""
         conn = await self.get_db_connection(chat_id)
