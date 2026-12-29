@@ -131,6 +131,10 @@ class Settings(BaseSettings):
     episodic_min_similarity: float = 0.30           # cosine floor; small talk scores ~0.2, real matches 0.3+
     memory_user_name: str = ""                      # her name, used for her lines in episode prompts ("THEM" if empty)
 
+    # Session ids whose stored card is NOT replaced when a Telegram turn brings a
+    # different one (comma separated). See Step 2 in app/routes/chat.py.
+    persona_refresh_skip: str = ""
+
     # --- Inner life (per-character private state, auto-updated) ---
     # One Notion page per character ("<Name> — Inner Life"): mood, what's on their
     # mind about her, what to bring up next, what they've been up to. Rewritten by

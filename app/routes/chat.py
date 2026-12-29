@@ -250,19 +250,38 @@ async def chat_completions(request: ChatCompletionRequest):
             }
         )
         
-        # Step 2: Check if persona exists, if not extract from system messages
+        # A live voice call asks for the quick path (see the knowledge-base step).
+        _fast = bool(getattr(request, "fast", False))
+
+        # Step 2: the character card. Stored from the first system message, and
+        # replaced whenever a Telegram turn brings a different one: the bot
+        # rebuilds the prompt from the current SillyTavern card every turn, and
+        # without this a card edit never reached the model (most characters were
+        # still on their card from May). Calls (jamie-call: streamed, usually
+        # fast) send their own call-style prompt, so they keep the stored one.
         persona = await memory_manager.get_persona(chat_id)
-        if not persona:
-            # Extract persona from system messages
-            for msg in request.messages:
-                if msg.role == "system":
-                    await memory_manager.store_persona(
-                        chat_id=chat_id,
-                        persona_text=msg.content,
-                        generate_embeddings=True
-                    )
-                    persona = msg.content
-                    break
+        incoming_card = next((m.content for m in request.messages if m.role == "system"), None)
+        if incoming_card and not persona:
+            await memory_manager.store_persona(
+                chat_id=chat_id,
+                persona_text=incoming_card,
+                generate_embeddings=True
+            )
+            persona = incoming_card
+        elif (incoming_card and not _fast and not request.stream
+              and incoming_card != persona
+              and chat_id not in {x.strip() for x in settings.persona_refresh_skip.split(",")}):
+            # Embeddings are left alone: the persona chunks in the vector store
+            # have fixed ids, so re-embedding would leave stale extra chunks.
+            await memory_manager.store_persona(
+                chat_id=chat_id,
+                persona_text=incoming_card,
+                generate_embeddings=False
+            )
+            logger.info("Persona refreshed from the current card",
+                        extra={"chat_id": chat_id, "old_chars": len(persona),
+                               "new_chars": len(incoming_card)})
+            persona = incoming_card
         
         # Step 2b: Character relational-state memory (backend-driven, cost-neutral).
         # Read the character's persistent memory page (shared across all its chats
@@ -329,9 +348,6 @@ async def chat_completions(request: ChatCompletionRequest):
                         "similarities": [round(e[2], 3) for e in _episodes]})
             except Exception as _ep_err:
                 logger.warning(f"Episode retrieval failed, proceeding without: {_ep_err}")
-
-        # A live voice call asks for the quick path (see the knowledge-base step).
-        _fast = bool(getattr(request, "fast", False))
 
         # Step 3: Retrieve semantic context via RAG (trim when curated memory present)
         _rag_top_k = settings.rag_top_k
