@@ -207,7 +207,8 @@ async def rebuild_inner(mm: MemoryManager, llm, docs: dict) -> None:
         exists, _ = await _readable(key)
         if not exists:
             _retire(key)
-        ok = await inner_life.update(chat_id, name, persona, mm, llm, "daily")
+        ok = await inner_life.update(chat_id, name, persona, mm, llm, "daily",
+                                     inner_life._characters().get(chat_id))
         log.info("%s: inner life %s", chat_id, "written" if ok else "FAILED")
 
 

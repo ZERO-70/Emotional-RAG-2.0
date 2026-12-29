@@ -144,6 +144,8 @@ class Settings(BaseSettings):
     inner_life_max_inject_chars: int = 1600         # cap on the block injected into context
     inner_life_daily_hours: float = 24.0            # refresh a quiet character after this long
     inner_life_check_minutes: float = 30.0          # how often the daily refresher looks
+    inner_life_group_chats: str = ""                # session ids of group threads (Bird's), comma separated
+    inner_life_group_cooldown_hours: float = 3.0    # min gap between group-triggered updates per character
 
     # Phase 2: ChromaDB Configuration
     chromadb_path: str = "./data/chromadb"

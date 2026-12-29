@@ -152,6 +152,8 @@ async def _refresh_memory(chat_id: str, display_name: str, persona: Optional[str
     if wrote and inner_life.is_enabled():
         await inner_life.update(chat_id, display_name, persona, memory_manager, llm_client,
                                 "after_chat")
+        # A group thread (Bird's) is also time with everyone else in the scene.
+        await inner_life.update_group_members(chat_id, memory_manager, llm_client)
 
 
 @router.post("/v1/chat/completions", response_model=ChatCompletionResponse)
